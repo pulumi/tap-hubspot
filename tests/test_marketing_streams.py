@@ -59,6 +59,7 @@ class FakeHubSpot:
         self.lists: list[dict] = []
         self.members: dict[str, list[str]] = {}
         self.fail_on_list: str | None = None
+        self.fail_on_campaign: int | None = None
         self.calls: list[tuple[str, dict]] = []
         self.fail_on_window_start: int | None = None
         self.page_size = 2
@@ -84,7 +85,7 @@ class FakeHubSpot:
         page = rows[offset : offset + self.page_size]
         return page, offset + self.page_size < len(rows)
 
-    def _route(self, path: str, query: dict) -> dict | list:  # noqa: PLR0911
+    def _route(self, path: str, query: dict) -> dict | list:  # noqa: C901, PLR0911
         offset = int(query.get("offset", 0))
         if path == "/email/public/v1/events":
             start, end = int(query["startTimestamp"]), int(query["endTimestamp"])
@@ -119,6 +120,8 @@ class FakeHubSpot:
             return {"campaigns": page, "hasMore": more, "offset": offset + len(page)}
         if path.startswith("/email/public/v1/campaigns/"):
             campaign_id = int(path.rsplit("/", 1)[1])
+            if campaign_id == self.fail_on_campaign:
+                raise requests.exceptions.ConnectionError("fake outage")  # noqa: EM101, TRY003
             group_id = self.campaigns.get(campaign_id, (0, campaign_id))[1]
             return {
                 "id": campaign_id,
@@ -615,3 +618,34 @@ def test_campaign_ids_alone_leave_the_campaigns_state(fake: FakeHubSpot) -> None
     assert [r["record"]["id"] for r in records] == [1, 2]
     assert campaign_detail_ids(fake) == []
     assert not states[-1]["bookmarks"].get("campaigns")
+
+
+def test_campaigns_keep_the_bookmark_when_the_sync_stops(fake: FakeHubSpot) -> None:
+    """A sync that stops before the end does not move the bookmark of campaigns.
+
+    The list is newest first, so the campaigns that were read are newer than the
+    ones that were not. The next sync reads all of them again.
+    """
+    fake.campaigns = {i: (T0 + i * DAY, i) for i in range(1, 5)}
+    fake.fail_on_campaign = 2
+    bookmark = ms.ms_to_iso(T0)
+    state = {
+        "bookmarks": {
+            "campaigns": {
+                "replication_key": "lastUpdatedTime",
+                "replication_key_value": bookmark,
+            },
+        },
+    }
+
+    records, states = run_tap(
+        [ms.CampaignIdsStream, ms.CampaignsStream],
+        state=state,
+        expect_error=True,
+    )
+
+    assert [r["record"]["id"] for r in records if r["stream"] == "campaigns"] == [4, 3]
+    assert all(
+        s["bookmarks"]["campaigns"].get("replication_key_value") == bookmark
+        for s in states
+    )
