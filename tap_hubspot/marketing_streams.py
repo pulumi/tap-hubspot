@@ -270,13 +270,16 @@ class SubscriptionChangesStream(TimeWindowStream):
 
 
 class CampaignIdsStream(LegacyEmailStream):
-    """https://legacydocs.hubspot.com/docs/methods/email/get_campaigns_by_id.
+    """https://developers.hubspot.com/docs/api-reference/legacy/reporting/email-analytics/campaigns/get-email-public-v1-campaigns.
 
-    Parent of `campaigns`: the list endpoint returns ids only.
+    Parent of `campaigns`: the ids of the campaigns with activity, with the time of
+    their last activity (`lastUpdatedTime`), most recent activity first. Only the
+    campaigns at or after the bookmark of `campaigns` start a `campaigns` sync. When
+    this stream itself is not selected, it stops at that bookmark.
     """
 
     name = "campaign_ids"
-    path = "/campaigns/by-id"
+    path = "/campaigns"
     primary_keys = ("id",)
     records_jsonpath = "$.campaigns[*]"
 
@@ -299,25 +302,91 @@ class CampaignIdsStream(LegacyEmailStream):
             params["offset"] = next_page_token
         return params
 
+    _sync_cutoff_ms: int | None = None
+
+    def _cutoff_ms(self) -> int | None:
+        """Return the bookmark of `campaigns`, or the start_date, if it is later.
+
+        None when `campaigns` is not selected.
+        """
+        if not self.child_streams or not self.child_streams[0].selected:
+            return None
+        campaigns = self.child_streams[0]
+        # The SDK writes the starting value of `campaigns` when it syncs the stream.
+        # Write it now, with the same rules: none for a full table sync or for a
+        # bookmark of another replication key, and not before the start_date.
+        campaigns._write_starting_replication_value(None)  # noqa: SLF001
+        start = campaigns.get_starting_timestamp(None)
+        return to_ms(start) if start else None
+
+    @override
+    def get_next_page_token(
+        self,
+        response: requests.Response,
+        previous_token: t.Any,
+    ) -> t.Any:
+        rows = response.json().get("campaigns") or []
+        # A selected stream reads all campaigns.
+        cutoff_ms = None if self.selected else self._sync_cutoff_ms
+        if cutoff_ms is not None and rows and rows[-1]["lastUpdatedTime"] < cutoff_ms:
+            return None
+        return super().get_next_page_token(response, previous_token)
+
+    @override
+    def generate_child_contexts(
+        self,
+        record: Record,
+        context: Context | None,
+    ) -> t.Iterable[Context | None]:
+        cutoff_ms = self._sync_cutoff_ms
+        if cutoff_ms is None or record["lastUpdatedTime"] >= cutoff_ms:
+            yield self.get_child_context(record, context)
+
+    @override
+    def get_records(self, context: Context | None) -> t.Iterable[dict]:
+        for campaigns in self.child_streams:
+            t.cast("CampaignsStream", campaigns).read_ids.clear()
+        self._sync_cutoff_ms = self._cutoff_ms()
+        yield from super().get_records(context)
+
     @override
     def get_child_context(self, record: Record, context: Context | None) -> dict:
-        return {"campaign_id": record["id"]}
+        return {
+            "campaign_id": record["id"],
+            "lastUpdatedTime": record["lastUpdatedTime"],
+        }
+
+
+# The campaign type of a send in local time.
+LOCAL_TIME = "LOCALTIME_EMAIL"
 
 
 class CampaignsStream(LegacyEmailStream):
     """https://legacydocs.hubspot.com/docs/methods/email/get_campaign_data.
 
-    Full table: the API has no modified date for campaigns, and the counters change
-    after a send.
+    Reads the campaigns of `campaign_ids` whose last activity is not older than the
+    bookmark. A send in local time has a campaign for each time zone, and a group
+    campaign (`groupId`) whose counters are the sums of theirs. The activity is on
+    the time zone campaigns only, so the group campaign is read with them. For
+    other types, `groupId` is not always a campaign (automated emails), so it is
+    not read.
     """
 
     name = "campaigns"
     parent_stream_type = CampaignIdsStream
     path = "/campaigns/{campaign_id}"
     primary_keys = ("id",)
+    replication_key = "lastUpdatedTime"
+    is_sorted = False
     records_jsonpath = "$"
     # One state entry instead of one per campaign.
     state_partitioning_keys = ()
+
+    def __init__(self, *args: t.Any, **kwargs: t.Any) -> None:  # noqa: D107
+        super().__init__(*args, **kwargs)
+        # The campaigns read in this sync: a group campaign has many time zone
+        # campaigns.
+        self.read_ids: set[int] = set()
 
     schema = th.PropertiesList(
         th.Property("id", th.IntegerType),
@@ -337,6 +406,15 @@ class CampaignsStream(LegacyEmailStream):
         th.Property("lastProcessingFinishedAt", th.IntegerType),
         th.Property("lastProcessingStateChangeAt", th.IntegerType),
         th.Property("counters", th.ObjectType(additional_properties=th.IntegerType)),
+        th.Property(
+            "lastUpdatedTime",
+            th.DateTimeType,
+            description=(
+                "Last activity of the campaign. For the group campaign of a send "
+                "in local time, the last activity of the time zone campaign that "
+                "it was read with."
+            ),
+        ),
     ).to_dict()
 
     @override
@@ -346,6 +424,30 @@ class CampaignsStream(LegacyEmailStream):
         next_page_token: t.Any,
     ) -> dict[str, t.Any]:
         return {}
+
+    @override
+    def get_records(self, context: Context | None) -> t.Iterable[dict]:
+        context = t.cast("Context", context)
+        start = self.get_starting_timestamp(context)
+        if start is not None and context["lastUpdatedTime"] < to_ms(start):
+            return
+        if context["campaign_id"] in self.read_ids:
+            return
+        self.read_ids.add(context["campaign_id"])
+        for record in super().get_records(context):
+            # Before the yield: the SDK removes deselected properties from the record.
+            group_id = (
+                record.get("groupId") if record.get("type") == LOCAL_TIME else None
+            )
+            yield record
+            if group_id is not None and group_id not in self.read_ids:
+                yield from self.get_records({**context, "campaign_id": group_id})
+
+    @override
+    def post_process(self, row: Record, context: Context | None = None) -> Record:
+        context = t.cast("Context", context)
+        row["lastUpdatedTime"] = ms_to_iso(context["lastUpdatedTime"])
+        return row
 
 
 class FormsStream(HubspotStream):

@@ -52,7 +52,10 @@ class FakeHubSpot:
         self.events: list[dict] = []
         self.forms: list[dict] = []
         self.submissions: dict[str, list[dict]] = {}
-        self.campaign_ids: list[int] = []
+        # Campaign id: (lastUpdatedTime, groupId).
+        self.campaigns: dict[int, tuple[int, int]] = {}
+        # Campaign id: type, LOCALTIME_EMAIL if absent.
+        self.types: dict[int, str] = {}
         self.lists: list[dict] = []
         self.members: dict[str, list[str]] = {}
         self.fail_on_list: str | None = None
@@ -103,14 +106,24 @@ class FakeHubSpot:
             page, more = self._page(rows, after)
             paging = {"next": {"after": str(after + len(page))}} if more else None
             return {"results": page, **({"paging": paging} if paging else {})}
-        if path == "/email/public/v1/campaigns/by-id":
-            ids = [{"id": i} for i in self.campaign_ids]
-            page, more = self._page(ids, offset)
+        if path == "/email/public/v1/campaigns":
+            rows = sorted(
+                (
+                    {"id": i, "appId": 1, "appName": "Batch", "lastUpdatedTime": lut}
+                    for i, (lut, _) in self.campaigns.items()
+                ),
+                key=lambda c: c["lastUpdatedTime"],
+                reverse=True,
+            )
+            page, more = self._page(rows, offset)
             return {"campaigns": page, "hasMore": more, "offset": offset + len(page)}
         if path.startswith("/email/public/v1/campaigns/"):
             campaign_id = int(path.rsplit("/", 1)[1])
+            group_id = self.campaigns.get(campaign_id, (0, campaign_id))[1]
             return {
                 "id": campaign_id,
+                "groupId": group_id,
+                "type": self.types.get(campaign_id, "LOCALTIME_EMAIL"),
                 "name": f"c{campaign_id}",
                 "counters": {"sent": 3},
             }
@@ -152,6 +165,7 @@ def run_tap(
     state: dict | None = None,
     expect_error: bool = False,
     config: dict | None = None,
+    catalog: dict | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """Sync the given streams and return (records, states) from the Singer output."""
 
@@ -162,6 +176,7 @@ def run_tap(
     tap = Tap(
         config={"access_token": "x", "start_date": ms.ms_to_iso(T0), **(config or {})},
         state=state or {},
+        catalog=catalog,
         setup_mapper=True,
     )
     out = io.StringIO()
@@ -256,16 +271,79 @@ def test_form_submissions_stop_at_bookmark_and_skip_unexportable_forms(
     assert paths.count("/form-integrations/v1/submissions/forms/f-hubspot") == 3
 
 
-def test_campaigns_read_each_campaign_with_one_state_entry(fake: FakeHubSpot) -> None:
-    """Campaign details keep one state entry, not one per campaign."""
-    fake.campaign_ids = [11, 12, 13]
+def campaign_detail_ids(fake: FakeHubSpot) -> list[int]:
+    """Return the ids of the campaign detail requests, in order."""
+    return [
+        int(path.rsplit("/", 1)[1])
+        for path, _ in fake.calls
+        if path.startswith("/email/public/v1/campaigns/")
+    ]
 
-    records, states = run_tap([ms.CampaignIdsStream, ms.CampaignsStream])
+
+def test_campaigns_read_campaigns_with_activity_after_the_bookmark(
+    fake: FakeHubSpot,
+) -> None:
+    """Only campaigns whose last activity is not older than the bookmark are read."""
+    fake.campaigns = {
+        11: (T0 + 5 * DAY, 11),
+        12: (T0 + 4 * DAY, 12),
+        13: (T0 + 3 * DAY, 13),
+        14: (T0 + 3 * DAY - 1, 14),
+        15: (T0, 15),
+    }
+    state = {
+        "bookmarks": {
+            "campaigns": {
+                "replication_key": "lastUpdatedTime",
+                "replication_key_value": ms.ms_to_iso(T0 + 3 * DAY),
+            },
+        },
+    }
+
+    records, states = run_tap([ms.CampaignIdsStream, ms.CampaignsStream], state=state)
 
     campaigns = [r["record"] for r in records if r["stream"] == "campaigns"]
     assert [c["id"] for c in campaigns] == [11, 12, 13]
     assert campaigns[0]["counters"] == {"sent": 3}
-    assert "partitions" not in states[-1]["bookmarks"].get("campaigns", {})
+    assert campaigns[0]["lastUpdatedTime"] == ms.ms_to_iso(T0 + 5 * DAY)
+    ids = [r["record"]["id"] for r in records if r["stream"] == "campaign_ids"]
+    assert ids == [11, 12, 13, 14, 15]
+    assert campaign_detail_ids(fake) == [11, 12, 13]
+    assert "partitions" not in states[-1]["bookmarks"]["campaigns"]
+    assert bookmark(states[-1], "campaigns") == ms.ms_to_iso(T0 + 5 * DAY)
+
+
+def test_campaigns_read_the_group_campaign_once(fake: FakeHubSpot) -> None:
+    """A time zone campaign brings its group campaign, which is read once a sync."""
+
+    class Tap(TapHubspot):
+        def discover_streams(self) -> list:
+            return [ms.CampaignIdsStream(self), ms.CampaignsStream(self)]
+
+    fake.campaigns = {
+        21: (T0 + 3 * DAY, 20),
+        22: (T0 + 2 * DAY, 20),
+        31: (T0 + DAY, 31),
+    }
+
+    records, _ = run_tap([ms.CampaignIdsStream, ms.CampaignsStream])
+
+    campaigns = [r["record"] for r in records if r["stream"] == "campaigns"]
+    assert [(c["id"], c["lastUpdatedTime"]) for c in campaigns] == [
+        (21, ms.ms_to_iso(T0 + 3 * DAY)),
+        (20, ms.ms_to_iso(T0 + 3 * DAY)),
+        (22, ms.ms_to_iso(T0 + 2 * DAY)),
+        (31, ms.ms_to_iso(T0 + DAY)),
+    ]
+    assert campaign_detail_ids(fake) == [21, 20, 22, 31]
+
+    # A second sync of the same tap reads again the campaigns at its bookmark.
+    tap = Tap(config={"access_token": "x"})
+    with redirect_stdout(io.StringIO()):
+        tap.sync_all()
+        fake.calls = []
+        tap.sync_all()
+    assert campaign_detail_ids(fake) == [21, 20]
 
 
 def test_contact_lists_page_with_offset(fake: FakeHubSpot) -> None:
@@ -402,3 +480,138 @@ def test_crm_streams_use_date_based_urls() -> None:
     ids = client.IdOnlyObjectStream(tap, "deals")
     assert ids.get_url(None) == f"{base}/objects/{version}/deals"
     assert streams.ContactStream.incremental_path == "/contacts/search"
+
+
+def test_campaigns_with_a_full_table_catalog_without_group_id(
+    fake: FakeHubSpot,
+) -> None:
+    """A full table catalog reads the campaigns with activity and their groups.
+
+    The group campaign is read also when the catalog does not select `groupId`.
+    """
+    fake.campaigns = {21: (T0 + DAY, 20)}
+
+    class Tap(TapHubspot):
+        def discover_streams(self) -> list:
+            return [ms.CampaignIdsStream(self), ms.CampaignsStream(self)]
+
+    catalog = Tap(config={"access_token": "x"}).catalog_dict
+    for entry in catalog["streams"]:
+        for item in entry["metadata"]:
+            if item["breadcrumb"] == []:
+                item["metadata"]["selected"] = True
+                if entry["tap_stream_id"] == "campaigns":
+                    # As discovered before campaigns had a replication key.
+                    item["metadata"]["forced-replication-method"] = "FULL_TABLE"
+                    item["metadata"].pop("valid-replication-keys", None)
+                    item["metadata"].pop("replication-key", None)
+                    entry["replication_method"] = "FULL_TABLE"
+                    entry.pop("replication_key", None)
+            if item["breadcrumb"] == ["properties", "groupId"]:
+                item["metadata"]["selected"] = False
+
+    records, _ = run_tap([ms.CampaignIdsStream, ms.CampaignsStream], catalog=catalog)
+
+    campaigns = [r["record"] for r in records if r["stream"] == "campaigns"]
+    assert [c["id"] for c in campaigns] == [21, 20]
+    assert "groupId" not in campaigns[0]
+
+
+def test_campaign_ids_stop_at_the_bookmark_when_not_selected(fake: FakeHubSpot) -> None:
+    """Without campaign_ids selected, the list stops at the bookmark of campaigns."""
+    fake.campaigns = {i: (T0 + i * DAY, i) for i in range(1, 7)}
+
+    class Tap(TapHubspot):
+        def discover_streams(self) -> list:
+            return [ms.CampaignIdsStream(self), ms.CampaignsStream(self)]
+
+    catalog = Tap(config={"access_token": "x"}).catalog_dict
+    for entry in catalog["streams"]:
+        for item in entry["metadata"]:
+            if item["breadcrumb"] == []:
+                item["metadata"]["selected"] = entry["tap_stream_id"] == "campaigns"
+    state = {
+        "bookmarks": {
+            "campaigns": {
+                "replication_key": "lastUpdatedTime",
+                "replication_key_value": ms.ms_to_iso(T0 + 5 * DAY),
+            },
+        },
+    }
+
+    records, _ = run_tap(
+        [ms.CampaignIdsStream, ms.CampaignsStream],
+        state=state,
+        catalog=catalog,
+    )
+
+    assert [r["record"]["id"] for r in records] == [6, 5]
+    # Pages of 2: 6-5, then 4-3 passes the bookmark and paging stops.
+    assert [path for path, _ in fake.calls].count("/email/public/v1/campaigns") == 2
+    assert campaign_detail_ids(fake) == [6, 5]
+
+    # A full table sync of campaigns reads all campaigns.
+    for entry in catalog["streams"]:
+        if entry["tap_stream_id"] == "campaigns":
+            entry["replication_method"] = "FULL_TABLE"
+            for item in entry["metadata"]:
+                if item["breadcrumb"] == []:
+                    item["metadata"]["forced-replication-method"] = "FULL_TABLE"
+    fake.calls = []
+    records, _ = run_tap(
+        [ms.CampaignIdsStream, ms.CampaignsStream],
+        state=state,
+        catalog=catalog,
+    )
+
+    assert [r["record"]["id"] for r in records] == [6, 5, 4, 3, 2, 1]
+
+
+def test_campaign_ids_without_campaigns(fake: FakeHubSpot) -> None:
+    """campaign_ids reads all ids also without the campaigns stream."""
+    fake.campaigns = {1: (T0 + DAY, 1), 2: (T0, 2)}
+
+    records, _ = run_tap([ms.CampaignIdsStream])
+
+    assert [r["record"]["id"] for r in records] == [1, 2]
+
+
+def test_campaigns_read_only_the_group_of_a_send_in_local_time(
+    fake: FakeHubSpot,
+) -> None:
+    """The groupId of an automated email is not a campaign, so it is not read."""
+    fake.campaigns = {1: (T0 + DAY, 100), 2: (T0, 200)}
+    fake.types = {1: "AUTOMATED_EMAIL", 2: "LOCALTIME_EMAIL"}
+
+    records, _ = run_tap([ms.CampaignIdsStream, ms.CampaignsStream])
+
+    assert campaign_detail_ids(fake) == [1, 2, 200]
+    assert [r["record"]["id"] for r in records if r["stream"] == "campaigns"] == [
+        1,
+        2,
+        200,
+    ]
+
+
+def test_campaign_ids_alone_leave_the_campaigns_state(fake: FakeHubSpot) -> None:
+    """With only campaign_ids selected, the tap writes no state for campaigns."""
+    fake.campaigns = {1: (T0 + DAY, 1), 2: (T0, 2)}
+
+    class Tap(TapHubspot):
+        def discover_streams(self) -> list:
+            return [ms.CampaignIdsStream(self), ms.CampaignsStream(self)]
+
+    catalog = Tap(config={"access_token": "x"}).catalog_dict
+    for entry in catalog["streams"]:
+        for item in entry["metadata"]:
+            if item["breadcrumb"] == []:
+                item["metadata"]["selected"] = entry["tap_stream_id"] == "campaign_ids"
+
+    records, states = run_tap(
+        [ms.CampaignIdsStream, ms.CampaignsStream],
+        catalog=catalog,
+    )
+
+    assert [r["record"]["id"] for r in records] == [1, 2]
+    assert campaign_detail_ids(fake) == []
+    assert not states[-1]["bookmarks"].get("campaigns")
