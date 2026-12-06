@@ -85,14 +85,14 @@ A Hubspot access token is required to make API requests. (See [Hubspot API](http
 | `properties` | Full Table | Property definitions for all CRM object types |
 | `email_events` | Incremental | Marketing email events (sent, delivered, open, click, bounce, ...) |
 | `subscription_changes` | Incremental | Timeline of email subscription changes per recipient |
-| `campaign_ids` | Full Table | Marketing email campaign ids (parent of `campaigns`) |
-| `campaigns` | Full Table | Marketing email campaigns with their counters |
+| `campaign_ids` | Full Table | Ids of the marketing email campaigns with activity, and the time of their last activity (parent of `campaigns`) |
+| `campaigns` | Incremental | Marketing email campaigns with their counters (child of `campaign_ids`) |
 | `forms` | Full Table | Forms of all types |
 | `form_submissions` | Incremental | Submissions of each form (child of `forms`) |
 | `contact_lists` | Full Table | Lists of all object types |
 | `list_memberships` | Incremental | Members of the static lists (child of `contact_lists`) |
 
-`email_events` and `subscription_changes` read one day at a time, from old to new, and save the bookmark after each day. They need a `start_date` or a bookmark. `form_submissions` keeps a bookmark per form and stops at the first page that reaches it. Submissions of `FACEBOOK_LEAD_AD`, `MEETING`, `DOCUMENT` and `BLOG_COMMENT` forms cannot be exported, so the tap does not request them.
+`email_events` and `subscription_changes` read one day at a time, from old to new, and save the bookmark after each day. They need a `start_date` or a bookmark. `form_submissions` keeps a bookmark per form and stops at the first page that reaches it. Submissions of `FACEBOOK_LEAD_AD`, `MEETING`, `DOCUMENT` and `BLOG_COMMENT` forms cannot be exported, so the tap does not request them. `campaigns` reads the campaigns whose last activity is not older than its bookmark, For a send in local time, it also reads the group campaign (`groupId`): its counters are the sums of the time zone campaigns, which have the activity. A campaign that has never been sent has no activity, so the tap reads it after its first send.
 
 `list_memberships` reads the members of the `MANUAL` and `SNAPSHOT` lists. The members of a dynamic list follow from its filters, and a read of them can take many more requests. The stream keeps a bookmark per list and reads all members of a list again when `membershipsUpdatedAt` of the list (its last update, add or remove) is newer than the bookmark. The current members of a list are the rows with the `membershipsUpdatedAt` that `contact_lists` has for the list. The stream does not read empty lists.
 
@@ -190,7 +190,7 @@ you are limited to only pulling data for a single pipeline ID from v3, whereas t
 2. [EmailSubscriptions](https://legacydocs.hubspot.com/docs/methods/email/email_subscriptions_overview): The v3 endpoint requires you to set a single email address to pull subscription data, whereas
 the v1 endpoint allows you to pull data from all emails.
 3. [EmailEvents](https://legacydocs.hubspot.com/docs/methods/email/get_events), [SubscriptionChanges](https://legacydocs.hubspot.com/docs/methods/email/get_subscriptions_timeline),
-[CampaignIds and Campaigns](https://legacydocs.hubspot.com/docs/methods/email/get_campaigns_by_id), [Forms](https://legacydocs.hubspot.com/docs/methods/forms/v2/get_forms) and
+[CampaignIds and Campaigns](https://developers.hubspot.com/docs/api-reference/legacy/reporting/email-analytics/campaigns/get-email-public-v1-campaigns), [Forms](https://legacydocs.hubspot.com/docs/methods/forms/v2/get_forms) and
 [FormSubmissions](https://legacydocs.hubspot.com/docs/methods/forms/get-submissions-for-a-form): these APIs have no date-based replacement yet.
 4. Users, Teams, custom object schemas and associations use the v3 and v4 endpoints.
 
